@@ -195,10 +195,10 @@ index 00000000..a5dc79da
 +) &
 diff --git a/general/package/catd/src/Makefile b/general/package/catd/src/Makefile
 new file mode 100644
-index 00000000..1cf5eb56
+index 00000000..61e3fc26
 --- /dev/null
 +++ b/general/package/catd/src/Makefile
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,28 @@
 +CC      ?= gcc
 +CFLAGS  ?= -Wall -Wextra -std=c99 -pedantic -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
 +LDFLAGS ?= -lmosquitto -lpthread
@@ -216,20 +216,23 @@ index 00000000..1cf5eb56
 +$(TARGET): $(OBJS)
 +	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 +
-+# Host-side unit tests for the pure frame decoders (no mosquitto/target deps).
++# Host-side unit tests for the UART layer and the daemon logic (no
++# mosquitto/target deps; test/mosquitto.h stands in for the library).
 +# Run on the build host: make test
-+test: test_uart.c uart.c uart.h
-+	$(CC) $(CFLAGS) -o test_uart test_uart.c uart.c
++test: test_uart.c test_catd.c catd.c uart.c gpio.c uart.h gpio.h test/mosquitto.h
++	$(CC) $(CFLAGS) -o test_uart test_uart.c uart.c -lutil
 +	./test_uart
++	$(CC) $(CFLAGS) -Itest -o test_catd test_catd.c uart.c gpio.c -lpthread
++	./test_catd >/dev/null
 +
 +clean:
-+	rm -f $(TARGET) $(OBJS) test_uart
++	rm -f $(TARGET) $(OBJS) test_uart test_catd
 diff --git a/general/package/catd/src/catd.c b/general/package/catd/src/catd.c
 new file mode 100644
-index 00000000..eb5af8ff
+index 00000000..714a86d1
 --- /dev/null
 +++ b/general/package/catd/src/catd.c
-@@ -0,0 +1,1767 @@
+@@ -0,0 +1,1955 @@
 +/*
 + * catd — MQTT bridge daemon for Dogness cat feeder
 + *
@@ -250,6 +253,7 @@ index 00000000..eb5af8ff
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <sys/timex.h>
 +#include <syslog.h>
 +#include <time.h>
 +#include <unistd.h>
@@ -305,10 +309,31 @@ index 00000000..eb5af8ff
 +static int g_uart_fd = -1;
 +static pthread_mutex_t g_uart_lock = PTHREAD_MUTEX_INITIALIZER;
 +
-+/* Feed state */
-+static volatile int g_feed_pending;
++/*
++ * Manual feed progress. The MQTT thread starts a feed; the main loop moves it
++ * along. The MCU can stop hearing us (seen for 11 hours), and the frame that
++ * wakes it is itself lost, so a clock query must be answered before the feed
++ * command goes out. The feed command is never repeated: a lost ack would mean
++ * a double portion.
++ */
++enum feed_state {
++	FEED_IDLE = 0,
++	FEED_PROBING,                /* waiting for the MCU to answer a query */
++	FEED_SENT,                   /* command written, no ack yet */
++	FEED_ACKED,                  /* ack seen, waiting for the result */
++};
++#define FEED_PROBE_INTERVAL  2       /* s between queries while probing */
++#define FEED_PROBE_LIMIT     10      /* s before giving up on the MCU */
++#define FEED_COMPLETE_HOLD   60      /* s "complete" shows before "idle" */
++
++static pthread_mutex_t g_feed_lock = PTHREAD_MUTEX_INITIALIZER;
++static enum feed_state g_feed_state;
 +static int g_feed_amount = 1;        /* slider value, 1..10 (×10 = MCU weight) */
-+static time_t g_feed_start;
++static int g_feed_portions;          /* portions of the feed in progress */
++static time_t g_feed_since;          /* when the current state began */
++static time_t g_feed_last_probe;
++static const char *volatile g_feed_status = "idle";  /* last one published */
++static time_t g_feed_status_at;
 +
 +/* GPIO/light states */
 +static int g_ir_led_state;
@@ -318,14 +343,24 @@ index 00000000..eb5af8ff
 +
 +/* Periodic-poll bookkeeping */
 +static time_t g_last_brightness;
-+static time_t g_last_time_sync;
-+static time_t g_last_mcu_query;   /* re-query MCU version/time if we never got a response */
++static time_t g_last_mcu_query;   /* re-query MCU version if we never got a response */
 +static time_t g_last_gpio_poll;   /* re-read IR LED / IR cut so HA stays in sync with majestic */
 +
 +/* MCU info */
 +static char  g_mcu_version[32];
 +static int   g_mcu_have_version;
-+static int   g_mcu_have_time;
++
++/* The MCU clock is polled, both to correct drift and to notice an MCU that has
++ * stopped answering. Schedule writes made while it was deaf are lost, so the
++ * saved schedule is sent again once it recovers. */
++#define TIME_POLL_INTERVAL   300     /* s */
++#define TIME_POLL_RETRY      10      /* s, while a query is unanswered */
++#define MCU_DEAF_AFTER       2       /* s without a reply; normally a few ms */
++#define CLOCK_MAX_DRIFT      5       /* s, as stock */
++#define CLOCK_FEED_GUARD     120     /* s either side of a feed, as stock */
++static volatile time_t g_time_query_at;        /* last clock query, 0 = never */
++static volatile time_t g_unanswered_since;     /* oldest unanswered one, 0 = none */
++static volatile int g_resend_schedule;
 +static int   g_chute_blocked = -1;   /* -1 = unknown until first cmd=0x11 frame */
 +
 +/* Cached schedule (slots 1..NUM_MEAL_SLOTS). We read these periodically
@@ -338,6 +373,14 @@ index 00000000..eb5af8ff
 +static void publish_mcu_version(void);
 +static void publish_mcu_time(time_t mcu_unix, int drift_sec);
 +static void request_full_schedule(void);
++
++/* Seconds for measuring intervals; unlike time(), NTP never steps it. */
++static time_t mono_now(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec;
++}
 +
 +/* ------------------------------------------------------------------ */
 +/* Logging                                                             */
@@ -370,6 +413,17 @@ index 00000000..eb5af8ff
 +	vsnprintf(buf, sizeof(buf), fmt, ap);
 +	va_end(ap);
 +	syslog(LOG_ERR, "%s", buf);
++}
++
++/* Frame bytes as "ff fc 07 ..." for logs and the result payload */
++#define HEX_BUF (3 * (MCU_MAX_PAYLOAD + 4) + 1)
++static const char *hex_str(char out[HEX_BUF], const uint8_t *b, int n)
++{
++	int pos = 0;
++	out[0] = '\0';
++	for (int i = 0; i < n && pos < HEX_BUF - 3; i++)
++		pos += snprintf(out + pos, HEX_BUF - pos, "%02x ", b[i]);
++	return out;
 +}
 +
 +/* ------------------------------------------------------------------ */
@@ -735,27 +789,35 @@ index 00000000..eb5af8ff
 +			  payload, 1, retain);
 +}
 +
++/* `status` must be a string literal: the pointer is kept for reconnects. */
 +static void publish_feed_status(const char *status)
 +{
++	g_feed_status_at = mono_now();
++	g_feed_status = status;
 +	mqtt_publish(TOPIC_PREFIX "feed/status", status, 1);
 +}
 +
 +static void publish_feed_result(const struct mcu_feed_result *r,
 +				const uint8_t *raw, int raw_len)
 +{
-+	char hexbuf[192] = "";
-+	int hpos = 0;
-+	for (int i = 0; i < raw_len && hpos < (int)sizeof(hexbuf) - 3; i++)
-+		hpos += snprintf(hexbuf + hpos, sizeof(hexbuf) - hpos,
-+				 "%02x ", raw[i]);
++	char hexbuf[HEX_BUF];
++	hex_str(hexbuf, raw, raw_len);
++
++	/* The time makes each result distinct. Without it a daily feed repeats
++	 * the same payload and HA records no change. */
++	time_t now = time(NULL);
++	struct tm utc;
++	char iso[40];
++	gmtime_r(&now, &utc);
++	strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &utc);
 +
 +	char json[512];
 +	snprintf(json, sizeof(json),
 +		 "{\"portions\":%d,\"weight\":%d,\"food_confirmed\":%s,"
-+		 "\"feed_type\":%d,\"audio\":%d,\"raw\":\"%s\"}",
++		 "\"feed_type\":%d,\"audio\":%d,\"time\":\"%s\",\"raw\":\"%s\"}",
 +		 r->portions, r->weight,
 +		 r->food_confirmed ? "true" : "false",
-+		 r->feed_type, r->audio_index, hexbuf);
++		 r->feed_type, r->audio_index, iso, hexbuf);
 +	/* retain=1: HA restores the last result after a restart / MQTT
 +	 * reconnect / discovery re-announce. With retain=0 the Feed Result
 +	 * sensor reverts to "unknown" between feeds. */
@@ -847,7 +909,7 @@ index 00000000..eb5af8ff
 +		"\"name\":\"Cat Feeder\","
 +		"\"mf\":\"Dogness\","
 +		"\"mdl\":\"PETS V200\","
-+		"\"sw\":\"catd 1.1\""
++		"\"sw\":\"catd 1.2\""
 +	"},"
 +	"\"avty_t\":\"homeassistant/cat/status\","
 +	"\"pl_avail\":\"online\","
@@ -1226,12 +1288,14 @@ index 00000000..eb5af8ff
 +	pthread_mutex_lock(&g_uart_lock);
 +	int ret = uart_send_set_time(g_uart_fd, time(NULL));
 +	pthread_mutex_unlock(&g_uart_lock);
-+	if (ret == 0) g_last_time_sync = time(NULL);
 +	return ret;
 +}
 +
 +static int mcu_get_time(void)
 +{
++	g_time_query_at = mono_now();
++	if (!g_unanswered_since)
++		g_unanswered_since = g_time_query_at;
 +	pthread_mutex_lock(&g_uart_lock);
 +	int ret = uart_send_get_time(g_uart_fd);
 +	pthread_mutex_unlock(&g_uart_lock);
@@ -1351,26 +1415,95 @@ index 00000000..eb5af8ff
 +	state_save();
 +}
 +
++/* Move the feed from one state to the next; 0 if it wasn't in `from`. */
++static int feed_advance(enum feed_state from, enum feed_state to)
++{
++	pthread_mutex_lock(&g_feed_lock);
++	int ok = (g_feed_state == from);
++	if (ok) {
++		g_feed_state = to;
++		g_feed_since = mono_now();
++	}
++	pthread_mutex_unlock(&g_feed_lock);
++	return ok;
++}
++
++static void feed_finish(const char *status)
++{
++	pthread_mutex_lock(&g_feed_lock);
++	g_feed_state = FEED_IDLE;
++	pthread_mutex_unlock(&g_feed_lock);
++	publish_feed_status(status);
++}
++
++/* The MCU just answered a query, so it will hear the feed command. */
++static void feed_mcu_answered(void)
++{
++	if (!feed_advance(FEED_PROBING, FEED_SENT))
++		return;
++	if (mcu_manual_feed(g_feed_portions * 10) < 0) {
++		log_err("catd: failed to send feed command\n");
++		feed_finish("error");
++	}
++}
++
++static void feed_tick(time_t now)
++{
++	pthread_mutex_lock(&g_feed_lock);
++	enum feed_state state = g_feed_state;
++	int elapsed = (int)(now - g_feed_since);
++	pthread_mutex_unlock(&g_feed_lock);
++
++	switch (state) {
++	case FEED_IDLE:
++		if (!strcmp(g_feed_status, "complete") &&
++		    now - g_feed_status_at >= FEED_COMPLETE_HOLD)
++			publish_feed_status("idle");
++		break;
++
++	case FEED_PROBING:
++		if (elapsed >= FEED_PROBE_LIMIT) {
++			log_err("catd: MCU not answering, feed not sent\n");
++			feed_finish("no_response");
++		} else if (now - g_feed_last_probe >= FEED_PROBE_INTERVAL) {
++			g_feed_last_probe = now;
++			mcu_get_time();
++		}
++		break;
++
++	case FEED_SENT:
++	case FEED_ACKED:
++		if (elapsed >= 15 + g_feed_portions * 5) {
++			int acked = (state == FEED_ACKED);
++			log_err("catd: feed timeout after %ds (%s)\n", elapsed,
++				acked ? "acked, no result" : "no ack");
++			feed_finish(acked ? "timeout" : "no_ack");
++		}
++		break;
++	}
++}
++
 +static void handle_feed_command(const char *payload)
 +{
 +	(void)payload;
-+	if (g_feed_pending) {
++	pthread_mutex_lock(&g_feed_lock);
++	int busy = (g_feed_state != FEED_IDLE);
++	if (!busy) {
++		g_feed_state = FEED_PROBING;
++		g_feed_portions = g_feed_amount;
++		g_feed_since = g_feed_last_probe = mono_now();
++	}
++	pthread_mutex_unlock(&g_feed_lock);
++
++	if (busy) {
 +		log_info("catd: feed already in progress, ignoring\n");
 +		publish_feed_status("busy");
 +		return;
 +	}
-+	int mcu_weight = g_feed_amount * 10;
 +	log_info("catd: feed triggered, amount=%d mcu_weight=%d\n",
-+		 g_feed_amount, mcu_weight);
++		 g_feed_portions, g_feed_portions * 10);
 +	publish_feed_status("feeding");
-+
-+	if (mcu_manual_feed(mcu_weight) < 0) {
-+		log_err("catd: failed to send feed command\n");
-+		publish_feed_status("error");
-+		return;
-+	}
-+	g_feed_pending = 1;
-+	g_feed_start = time(NULL);
++	mcu_get_time();   /* feed_mcu_answered() sends the feed on the reply */
 +}
 +
 +static void handle_ir_led_set(const char *payload)
@@ -1545,9 +1678,11 @@ index 00000000..eb5af8ff
 +	if (cfg.audio_url[0])      mqtt_publish(TOPIC_PREFIX "audio/stream", cfg.audio_url, 1);
 +	if (cfg.play_audio_url[0]) mqtt_publish(TOPIC_PREFIX "audio/play", cfg.play_audio_url, 1);
 +
-+	publish_feed_status("idle");
-+	/* Default chute = clear until MCU tells us otherwise via cmd=0x11. */
-+	mqtt_publish(TOPIC_PREFIX "chute/blocked", "false", 1);
++	/* This runs on every reconnect, so publish what we know, not defaults.
++	 * An unknown chute state shows as clear until the MCU reports it. */
++	mqtt_publish(TOPIC_PREFIX "feed/status", g_feed_status, 1);
++	mqtt_publish(TOPIC_PREFIX "chute/blocked",
++		     g_chute_blocked == 1 ? "true" : "false", 1);
 +	mqtt_publish(TOPIC_PREFIX "motion",
 +		     "{\"motion\":false,\"ts\":\"\",\"region\":[0,0,0,0]}", 1);
 +	{
@@ -1626,35 +1761,92 @@ index 00000000..eb5af8ff
 +/* MCU frame dispatch                                                  */
 +/* ------------------------------------------------------------------ */
 +
++static int near_feed_slot(time_t when)
++{
++	struct tm tm;
++	localtime_r(&when, &tm);
++	int tod = tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
++
++	for (int i = 1; i <= NUM_MEAL_SLOTS; i++) {
++		const struct mcu_slot *s = &g_schedule[i];
++		if (s->kind == MCU_SLOT_EMPTY || !s->enabled)
++			continue;
++		int d = abs(tod - (s->hour * 3600 + s->minute * 60));
++		if (d > 43200)
++			d = 86400 - d;   /* across midnight */
++		if (d <= CLOCK_FEED_GUARD)
++			return 1;
++	}
++	return 0;
++}
++
++/*
++ * True once ntpd has set the clock since boot. STA_UNSYNC is no use here:
++ * busybox ntpd never updates maxerror, so the kernel reports "unsynced" even
++ * while the clock is right. STA_PLL is set by ntpd's first adjustment.
++ */
++static int clock_disciplined(void)
++{
++	struct timex tx;
++	memset(&tx, 0, sizeof(tx));
++	return adjtimex(&tx) >= 0 && (tx.status & STA_PLL);
++}
++
++/*
++ * Correct the MCU clock under the same rules as stock: only past 5 s of drift,
++ * and never near an enabled feed, where stepping the clock back could run the
++ * feed twice and stepping it forward could skip it.
++ */
++static void correct_mcu_clock(time_t now, time_t mcu_unix)
++{
++	int drift = (int)(now - mcu_unix);
++
++	if (abs(drift) <= CLOCK_MAX_DRIFT || g_feed_state != FEED_IDLE)
++		return;
++	if (!clock_disciplined() || near_feed_slot(now) || near_feed_slot(mcu_unix))
++		return;
++	if (mcu_set_time_now() == 0)
++		log_info("catd: corrected MCU clock (was off by %ds)\n", drift);
++}
++
++static void on_feed_result(const struct mcu_frame *f)
++{
++	struct mcu_feed_result r;
++	char hex[HEX_BUF];
++
++	if (mcu_decode_feed_result(f, &r) != 0)
++		return;
++	log_info("catd: feed result cmd=0x%02x portions=%d weight=%d "
++		 "food_confirmed=%d feed_type=%d audio=%d raw=[ %s]\n",
++		 f->cmd, r.portions, r.weight, r.food_confirmed,
++		 r.feed_type, r.audio_index, hex_str(hex, f->raw, f->raw_len));
++	publish_feed_result(&r, f->raw, f->raw_len);
++	feed_finish("complete");
++}
++
 +static void on_frame(const struct mcu_frame *f)
 +{
++	char hex[HEX_BUF];
++
 +	switch (f->cmd) {
 +	case 0x01:
-+		/* ACK echoes byte 12 of TX. payload = 0x00 (manual) or slot (auto). */
-+		log_info("catd: feed ack (slot=%u)\n", f->payload[0]);
-+		if (g_feed_pending) {
-+			/* The cmd=0x07 result frame is what marks completion;
-+			 * the ACK alone just confirms the command was received. */
++		/* SOF1 decides: FC is a feed completion, FF the command ack.
++		 * The ack echoes byte 12 of the TX frame: 0 for a manual feed,
++		 * the slot number for a schedule write. */
++		if (f->sof1 == 0xFC) {
++			on_feed_result(f);
++			break;
 +		}
++		log_info("catd: feed ack (slot=%u) raw=[ %s]\n", f->payload[0],
++			 hex_str(hex, f->raw, f->raw_len));
++		if (f->payload[0] == 0)
++			feed_advance(FEED_SENT, FEED_ACKED);
 +		break;
 +
-+	case 0x07:   /* feed complete — normal food-present path */
-+	case 0x15: { /* feed complete — IR-beam food-present sensor path.
-+		      * Same 10-byte payload layout as 0x07; this firmware
-+		      * reports manual-feed completion here, so without it the
-+		      * feed never clears and always "times out". */
-+		struct mcu_feed_result r;
-+		if (mcu_decode_feed_result(f, &r) == 0) {
-+			log_info("catd: feed result cmd=0x%02x portions=%d weight=%d "
-+				 "food_confirmed=%d feed_type=%d audio=%d\n",
-+				 f->cmd, r.portions, r.weight, r.food_confirmed,
-+				 r.feed_type, r.audio_index);
-+			publish_feed_result(&r, f->raw, f->raw_len);
-+			publish_feed_status("complete");
-+			g_feed_pending = 0;
-+		}
++	case 0x07:   /* feed complete, normal */
++	case 0x15:   /* feed complete, IR beam saw food; same payload */
++		on_feed_result(f);
 +		break;
-+	}
 +
 +	case 0x05: {
 +		/* Async error (mid-feed jam / motor fault). payload[0] is the
@@ -1664,9 +1856,8 @@ index 00000000..eb5af8ff
 +		char code[8];
 +		snprintf(code, sizeof(code), "0x%02x", f->payload[0]);
 +		log_err("catd: MCU async error code %s\n", code);
-+		mqtt_publish(TOPIC_PREFIX "feed/status", "error", 1);
 +		mqtt_publish(TOPIC_PREFIX "feed/error_code", code, 1);
-+		g_feed_pending = 0;
++		feed_finish("error");
 +		break;
 +	}
 +
@@ -1704,11 +1895,23 @@ index 00000000..eb5af8ff
 +			tm.tm_sec   = t.second;
 +			tm.tm_isdst = -1;
 +			time_t mcu_unix = mktime(&tm);
-+			int drift = (int)(time(NULL) - mcu_unix);
-+			log_info("catd: MCU time %04d-%02d-%02d %02d:%02d:%02d (drift=%ds)\n",
-+				 t.year, t.month, t.day, t.hour, t.minute, t.second, drift);
-+			publish_mcu_time(mcu_unix, drift);
-+			g_mcu_have_time = 1;
++			time_t now = time(NULL);
++			publish_mcu_time(mcu_unix, (int)(now - mcu_unix));
++
++			if (g_unanswered_since &&
++			    mono_now() - g_unanswered_since >= MCU_DEAF_AFTER) {
++				log_err("catd: MCU answering again after %lds\n",
++					(long)(mono_now() - g_unanswered_since));
++				g_resend_schedule = 1;
++			}
++			g_unanswered_since = 0;
++
++			feed_mcu_answered();
++			correct_mcu_clock(now, mcu_unix);
++		} else if (f->cmd != 0x06 || f->payload[0] != 0x55) {
++			/* 06 01 55 is the MCU accepting a clock write */
++			log_info("catd: unexpected time frame raw=[ %s]\n",
++				 hex_str(hex, f->raw, f->raw_len));
 +		}
 +		break;
 +	}
@@ -1750,22 +1953,15 @@ index 00000000..eb5af8ff
 +			 f->payload[0], f->payload[1], f->payload[2]);
 +		break;
 +
-+	default: {
++	default:
 +		/* Frames the stock MCU emits that we don't decode yet:
 +		 *   0x03 schedule-write echo, 0x08 command-class handshake,
 +		 *   0x0B record-trigger, 0x18/0x19 sensor latches (battery / lid /
-+		 *   button?). Dump full payload so these can be identified from
++		 *   button?). Dump the bytes so these can be identified from
 +		 *   logs on a live unit. */
-+		char hex[3 * MCU_MAX_PAYLOAD + 1] = "";
-+		int hp = 0;
-+		for (int i = 0; i < f->len && i < MCU_MAX_PAYLOAD &&
-+				hp < (int)sizeof(hex) - 3; i++)
-+			hp += snprintf(hex + hp, sizeof(hex) - hp, "%02x ",
-+				       f->payload[i]);
-+		log_info("catd: unhandled frame sof1=0x%02x cmd=0x%02x len=%u payload=[ %s]\n",
-+			 f->sof1, f->cmd, f->len, hex);
++		log_info("catd: unhandled frame cmd=0x%02x raw=[ %s]\n",
++			 f->cmd, hex_str(hex, f->raw, f->raw_len));
 +		break;
-+	}
 +	}
 +}
 +
@@ -1811,9 +2007,10 @@ index 00000000..eb5af8ff
 +
 +static void periodic_tasks(void)
 +{
-+	time_t now = time(NULL);
++	time_t now = mono_now();
 +
 +	poll_brightness();
++	feed_tick(now);
 +
 +	/* Re-read GPIOs every 5 min so HA reflects majestic's day/night
 +	 * transitions on the IR LED / IR cut filter. */
@@ -1822,30 +2019,25 @@ index 00000000..eb5af8ff
 +		g_last_gpio_poll = now;
 +	}
 +
-+	/* Sync MCU clock every hour to bound long-term drift */
-+	if (now - g_last_time_sync >= 3600) {
-+		mcu_set_time_now();
++	/* Poll the MCU clock; the reply handler corrects drift. Not while a
++	 * feed is running, which does its own queries. */
++	int wait = g_unanswered_since ? TIME_POLL_RETRY : TIME_POLL_INTERVAL;
++	if (g_feed_state == FEED_IDLE &&
++	    (!g_time_query_at || now - g_time_query_at >= wait))
++		mcu_get_time();
++
++	if (g_resend_schedule && g_feed_state == FEED_IDLE &&
++	    !near_feed_slot(time(NULL))) {
++		g_resend_schedule = 0;
++		log_info("catd: resending saved schedule to the MCU\n");
++		mcu_push_saved_schedule();
 +	}
 +
-+	/* Re-query MCU version/time every 30 s until we get them. The MCU
-+	 * occasionally drops the first query if it's busy; this guarantees
-+	 * the corresponding HA entities eventually populate. */
-+	if ((!g_mcu_have_version || !g_mcu_have_time) &&
-+	    now - g_last_mcu_query >= 30) {
-+		if (!g_mcu_have_version) mcu_get_version();
-+		if (!g_mcu_have_time)    mcu_get_time();
++	/* Re-query the MCU version every 30 s until we get it. The MCU
++	 * occasionally drops the first query if it's busy. */
++	if (!g_mcu_have_version && now - g_last_mcu_query >= 30) {
++		mcu_get_version();
 +		g_last_mcu_query = now;
-+	}
-+
-+	/* Feed timeout */
-+	if (g_feed_pending) {
-+		int elapsed = (int)(now - g_feed_start);
-+		int feed_timeout = 15 + g_feed_amount * 5;
-+		if (elapsed >= feed_timeout) {
-+			log_err("catd: feed timeout after %ds\n", elapsed);
-+			publish_feed_status("timeout");
-+			g_feed_pending = 0;
-+		}
 +	}
 +}
 +
@@ -1956,17 +2148,16 @@ index 00000000..eb5af8ff
 +
 +	log_info("catd: entering main loop\n");
 +
-+	/* Push our time to the MCU on startup so subsequent schedules align */
-+	mcu_set_time_now();
-+
 +	while (g_running) {
 +		struct mcu_frame f;
-+		int got = uart_recv_frame(g_uart_fd, &f, 5);
++		int got = uart_recv_frame(g_uart_fd, &f, 1);
 +
 +		if (got == 1) {
 +			on_frame(&f);
 +		} else if (got < 0) {
-+			/* parse error / drained noise — keep going */
++			char hex[HEX_BUF];
++			log_err("catd: bad MCU frame raw=[ %s]\n",
++				hex_str(hex, f.raw, f.raw_len));
 +		}
 +
 +		periodic_tasks();
@@ -2097,12 +2288,512 @@ index 00000000..dc8d5fd6
 +void gpio_cleanup(int gpio_num);
 +
 +#endif
+diff --git a/general/package/catd/src/test/mosquitto.h b/general/package/catd/src/test/mosquitto.h
+new file mode 100644
+index 00000000..4411721b
+--- /dev/null
++++ b/general/package/catd/src/test/mosquitto.h
+@@ -0,0 +1,42 @@
++/* Host-test stand-in for libmosquitto: just the API catd.c uses. The functions
++ * are defined in test_catd.c, which records what gets published. */
++#ifndef TEST_MOSQUITTO_H
++#define TEST_MOSQUITTO_H
++#include <stdbool.h>
++
++struct mosquitto;
++struct mosquitto_message {
++	int mid;
++	char *topic;
++	void *payload;
++	int payloadlen;
++	int qos;
++	bool retain;
++};
++#define MOSQ_ERR_SUCCESS 0
++
++int mosquitto_lib_init(void);
++int mosquitto_lib_cleanup(void);
++struct mosquitto *mosquitto_new(const char *id, bool clean, void *obj);
++void mosquitto_destroy(struct mosquitto *m);
++int mosquitto_username_pw_set(struct mosquitto *m, const char *u, const char *p);
++int mosquitto_will_set(struct mosquitto *m, const char *topic, int len,
++		       const void *payload, int qos, bool retain);
++int mosquitto_connect(struct mosquitto *m, const char *host, int port, int ka);
++int mosquitto_disconnect(struct mosquitto *m);
++int mosquitto_loop_start(struct mosquitto *m);
++int mosquitto_loop_stop(struct mosquitto *m, bool force);
++int mosquitto_reconnect_delay_set(struct mosquitto *m, unsigned d, unsigned max,
++				  bool exponential);
++int mosquitto_publish(struct mosquitto *m, int *mid, const char *topic, int len,
++		      const void *payload, int qos, bool retain);
++int mosquitto_subscribe(struct mosquitto *m, int *mid, const char *sub, int qos);
++const char *mosquitto_strerror(int e);
++const char *mosquitto_connack_string(int c);
++void mosquitto_connect_callback_set(struct mosquitto *m,
++	void (*cb)(struct mosquitto *, void *, int));
++void mosquitto_disconnect_callback_set(struct mosquitto *m,
++	void (*cb)(struct mosquitto *, void *, int));
++void mosquitto_message_callback_set(struct mosquitto *m,
++	void (*cb)(struct mosquitto *, void *, const struct mosquitto_message *));
++#endif
+diff --git a/general/package/catd/src/test_catd.c b/general/package/catd/src/test_catd.c
+new file mode 100644
+index 00000000..986e4665
+--- /dev/null
++++ b/general/package/catd/src/test_catd.c
+@@ -0,0 +1,446 @@
++/*
++ * Host-side tests for catd's feed, status and clock behavior.
++ *
++ * catd.c is included whole, with the clock, NTP state and MQTT replaced, and a
++ * socketpair in place of the UART. Tests drive the same entry points the real
++ * loops do (MQTT handlers, on_frame, periodic_tasks) and check the bytes sent
++ * to the MCU and the topics published.
++ */
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/timex.h>
++#include <time.h>
++#include <unistd.h>
++#include <fcntl.h>
++
++static time_t t_wall, t_mono = 100000;
++static int t_ntp_disciplined;
++
++static time_t fake_time(time_t *out)
++{
++	if (out) *out = t_wall;
++	return t_wall;
++}
++static int fake_clock_gettime(clockid_t id, struct timespec *ts)
++{
++	ts->tv_sec = (id == CLOCK_REALTIME) ? t_wall : t_mono;
++	ts->tv_nsec = 0;
++	return 0;
++}
++static int fake_adjtimex(struct timex *t)
++{
++	/* busybox ntpd never clears STA_UNSYNC; seen as 0x4041 on the feeder */
++	t->status = STA_UNSYNC | (t_ntp_disciplined ? STA_PLL : 0);
++	return TIME_ERROR;
++}
++static int fake_connect(int fd, const struct sockaddr *a, socklen_t l)
++{
++	(void)fd; (void)a; (void)l;
++	return -1;	/* no majestic here */
++}
++#define time(x)			fake_time(x)
++#define clock_gettime(a, b)	fake_clock_gettime(a, b)
++#define adjtimex(t)		fake_adjtimex(t)
++#define connect(a, b, c)	fake_connect(a, b, c)
++#define main			catd_main
++#include "catd.c"
++#undef main
++#undef time
++#undef clock_gettime
++#undef adjtimex
++#undef connect
++
++/* ---- MQTT recorder ---- */
++static struct { char topic[96]; char payload[512]; } g_pub[1024];
++static int g_npub;
++
++int mosquitto_publish(struct mosquitto *m, int *mid, const char *topic, int len,
++		      const void *payload, int qos, bool retain)
++{
++	(void)m; (void)mid; (void)qos; (void)retain;
++	if (g_npub < 1024) {
++		snprintf(g_pub[g_npub].topic, sizeof(g_pub[0].topic), "%s", topic);
++		snprintf(g_pub[g_npub].payload, sizeof(g_pub[0].payload), "%.*s",
++			 len, (const char *)payload);
++		g_npub++;
++	}
++	return 0;
++}
++int mosquitto_lib_init(void) { return 0; }
++int mosquitto_lib_cleanup(void) { return 0; }
++struct mosquitto *mosquitto_new(const char *i, bool c, void *o)
++{ (void)i; (void)c; (void)o; return NULL; }
++void mosquitto_destroy(struct mosquitto *m) { (void)m; }
++int mosquitto_username_pw_set(struct mosquitto *m, const char *u, const char *p)
++{ (void)m; (void)u; (void)p; return 0; }
++int mosquitto_will_set(struct mosquitto *m, const char *t, int l, const void *p,
++		       int q, bool r)
++{ (void)m; (void)t; (void)l; (void)p; (void)q; (void)r; return 0; }
++int mosquitto_connect(struct mosquitto *m, const char *h, int p, int k)
++{ (void)m; (void)h; (void)p; (void)k; return 0; }
++int mosquitto_disconnect(struct mosquitto *m) { (void)m; return 0; }
++int mosquitto_loop_start(struct mosquitto *m) { (void)m; return 0; }
++int mosquitto_loop_stop(struct mosquitto *m, bool f) { (void)m; (void)f; return 0; }
++int mosquitto_reconnect_delay_set(struct mosquitto *m, unsigned a, unsigned b, bool e)
++{ (void)m; (void)a; (void)b; (void)e; return 0; }
++int mosquitto_subscribe(struct mosquitto *m, int *i, const char *s, int q)
++{ (void)m; (void)i; (void)s; (void)q; return 0; }
++const char *mosquitto_strerror(int e) { (void)e; return ""; }
++const char *mosquitto_connack_string(int c) { (void)c; return ""; }
++void mosquitto_connect_callback_set(struct mosquitto *m,
++	void (*cb)(struct mosquitto *, void *, int)) { (void)m; (void)cb; }
++void mosquitto_disconnect_callback_set(struct mosquitto *m,
++	void (*cb)(struct mosquitto *, void *, int)) { (void)m; (void)cb; }
++void mosquitto_message_callback_set(struct mosquitto *m,
++	void (*cb)(struct mosquitto *, void *, const struct mosquitto_message *))
++{ (void)m; (void)cb; }
++
++/* Last payload published on homeassistant/cat/<sub>, or "" */
++static const char *last(const char *sub)
++{
++	char t[96];
++	snprintf(t, sizeof(t), TOPIC_PREFIX "%s", sub);
++	for (int i = g_npub - 1; i >= 0; i--)
++		if (!strcmp(g_pub[i].topic, t))
++			return g_pub[i].payload;
++	return "";
++}
++
++/* ---- harness ---- */
++static int g_fail, g_mcu_end = -1;
++#define CHECK(cond, ...) do {					\
++	if (!(cond)) {						\
++		fprintf(stderr, "FAIL %s:%d: ", __func__, __LINE__); \
++		fprintf(stderr, __VA_ARGS__);			\
++		fprintf(stderr, "\n");				\
++		g_fail++;					\
++	}							\
++} while (0)
++
++static uint8_t g_tx[8192], g_wire[8192];
++static int g_ntx, g_nwire;
++
++/* Collect what catd wrote, so a long pass() can't fill the socket. */
++static void drain(void)
++{
++	int n = (int)read(g_mcu_end, g_wire + g_nwire, sizeof(g_wire) - g_nwire);
++	if (n > 0) g_nwire += n;
++}
++/* Everything sent since the last call, into g_tx */
++static void read_tx(void)
++{
++	drain();
++	memcpy(g_tx, g_wire, g_nwire);
++	g_ntx = g_nwire;
++	g_nwire = 0;
++}
++/* Count frames starting with these bytes in the last read_tx() */
++static int sent(const uint8_t *p, int n)
++{
++	int hits = 0;
++	for (int i = 0; i + n <= g_ntx; i++)
++		if (!memcmp(g_tx + i, p, n)) hits++;
++	return hits;
++}
++static const uint8_t GET_TIME[] = { 0xff, 0xff, 0x09 };
++static const uint8_t SET_TIME[] = { 0xff, 0xff, 0x06, 0x06 };
++static const uint8_t FEED[]     = { 0xff, 0xff, 0x01, 0x0a, 0x3a };
++static const uint8_t SLOT_SET[] = { 0xff, 0xff, 0x01, 0x0a, 0xa5 };
++#define SENT(p) sent(p, (int)sizeof(p))
++
++static void rx(const uint8_t *raw, int n)
++{
++	struct mcu_frame f;
++	memset(&f, 0, sizeof(f));
++	f.sof1 = raw[1]; f.cmd = raw[2]; f.len = raw[3];
++	memcpy(f.raw, raw, n); f.raw_len = n;
++	memcpy(f.payload, raw + 4, f.len);
++	on_frame(&f);
++}
++#define RX(...) do { const uint8_t b_[] = { __VA_ARGS__ }; \
++	rx(b_, (int)sizeof(b_)); } while (0)
++#define ACK()         RX(0xff, 0xff, 0x01, 0x01, 0x00)
++#define MANUAL_DONE() RX(0xff, 0xfc, 0x07, 0x0a, 0x3a, 9, 3, 0x0e, 0x0b, 10, 0, 0x20, 0, 0)
++#define SCHED_DONE()  RX(0xff, 0xfc, 0x07, 0x0a, 0xa5, 0xa7, 0x7f, 23, 30, 20, 0, 0x11, 1, 0)
++
++/* MCU answers a clock query; its clock is `ahead` seconds ahead of ours. */
++static void mcu_time_reply(int ahead)
++{
++	time_t t = t_wall + ahead;
++	struct tm tm;
++	gmtime_r(&t, &tm);
++	RX(0xff, 0xff, 0x09, 0x06, (uint8_t)(tm.tm_year - 60),
++	   (uint8_t)(tm.tm_mon + 1), (uint8_t)tm.tm_mday, (uint8_t)tm.tm_hour,
++	   (uint8_t)tm.tm_min, (uint8_t)tm.tm_sec);
++}
++
++/* Let `s` seconds pass with the main loop ticking once a second. */
++static void pass(int s)
++{
++	while (s-- > 0) {
++		t_wall++; t_mono++;
++		periodic_tasks();
++		drain();
++	}
++}
++
++static void setup(void)
++{
++	int sv[2];
++	if (g_mcu_end >= 0) { close(g_mcu_end); close(g_uart_fd); }
++	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) abort();
++	fcntl(sv[1], F_SETFL, O_NONBLOCK);
++	g_uart_fd = sv[0];
++	g_mcu_end = sv[1];
++
++	t_wall = 1797940800;	/* 2026-12-22 12:00:00 UTC, no slot nearby */
++	t_mono += 1000;		/* never goes back, as on the device */
++	t_ntp_disciplined = 1;
++	g_mosq = (struct mosquitto *)1;
++	cfg.state_file[0] = '\0';
++	g_mcu_have_version = 1;
++	g_chute_blocked = -1;
++	g_feed_amount = 1;
++	memset(g_schedule, 0, sizeof(g_schedule));
++	g_schedule[1] = (struct mcu_slot){ .kind = MCU_SLOT_AUTOFEED,
++		.slot_num = 1, .hour = 23, .minute = 30, .weight = 2, .enabled = 1 };
++
++	/* Settle: answer the first clock poll, then forget the traffic. */
++	pass(1);
++	mcu_time_reply(0);
++	read_tx();
++	g_npub = 0;
++}
++
++/* Finish whatever a test left pending so the next one starts idle. */
++static void teardown(void)
++{
++	mcu_time_reply(0);
++	ACK();
++	MANUAL_DONE();
++	pass(120);
++}
++
++/* ---- feeding (#5, #13) ---- */
++
++static void test_feed_waits_for_mcu_to_answer(void)
++{
++	handle_feed_command("PRESS");
++	read_tx();
++	CHECK(!SENT(FEED), "feed sent before the MCU answered");
++	CHECK(SENT(GET_TIME) == 1, "no clock query sent first");
++	CHECK(!strcmp(last("feed/status"), "feeding"), "status=%s", last("feed/status"));
++
++	mcu_time_reply(0);
++	read_tx();
++	CHECK(SENT(FEED) == 1, "feed frames sent: %d", SENT(FEED));
++	ACK();
++	MANUAL_DONE();
++	CHECK(!strcmp(last("feed/status"), "complete"), "status=%s", last("feed/status"));
++}
++
++/* The query that frees a stuck MCU is itself swallowed, so ask again. */
++static void test_feed_retries_the_query_then_feeds_once(void)
++{
++	handle_feed_command("PRESS");
++	read_tx();
++	pass(3);
++	read_tx();
++	CHECK(SENT(GET_TIME) >= 1, "query not repeated");
++	mcu_time_reply(0);
++	mcu_time_reply(0);
++	read_tx();
++	CHECK(SENT(FEED) == 1, "feed frames sent: %d", SENT(FEED));
++}
++
++static void test_feed_gives_up_when_mcu_is_silent(void)
++{
++	handle_feed_command("PRESS");
++	pass(20);
++	read_tx();
++	CHECK(!SENT(FEED), "feed sent to a silent MCU");
++	CHECK(!strcmp(last("feed/status"), "no_response"), "status=%s", last("feed/status"));
++
++	/* A late answer must not dispense a feed already reported as failed. */
++	mcu_time_reply(0);
++	read_tx();
++	CHECK(!SENT(FEED), "late reply triggered the feed");
++}
++
++static void test_missing_ack_and_missing_result_differ(void)
++{
++	handle_feed_command("PRESS");
++	mcu_time_reply(0);
++	pass(30);
++	CHECK(!strcmp(last("feed/status"), "no_ack"), "no ack: %s", last("feed/status"));
++	teardown();
++	read_tx();
++
++	handle_feed_command("PRESS");
++	mcu_time_reply(0);
++	ACK();
++	pass(30);
++	CHECK(!strcmp(last("feed/status"), "timeout"), "acked: %s", last("feed/status"));
++	read_tx();
++	CHECK(SENT(FEED) == 1, "feed resent, could double-dispense");
++}
++
++static void test_fc_class_01_completes_the_feed(void)
++{
++	handle_feed_command("PRESS");
++	mcu_time_reply(0);
++	ACK();
++	CHECK(!strcmp(last("feed/status"), "feeding"), "ack ended it: %s", last("feed/status"));
++	RX(0xff, 0xfc, 0x01, 0x0a, 0x3a, 9, 3, 0x0e, 0x0b, 10, 0, 0x20, 0, 0);
++	CHECK(!strcmp(last("feed/status"), "complete"), "status=%s", last("feed/status"));
++}
++
++static void test_short_result_completes_the_feed(void)
++{
++	handle_feed_command("PRESS");
++	mcu_time_reply(0);
++	ACK();
++	RX(0xff, 0xfc, 0x07, 0x01, 0x00);
++	CHECK(!strcmp(last("feed/status"), "complete"), "status=%s", last("feed/status"));
++}
++
++/* ---- status publishing (#14) ---- */
++
++static void test_repeat_scheduled_feeds_are_visible(void)
++{
++	char first[512];
++	SCHED_DONE();
++	CHECK(!strcmp(last("feed/status"), "complete"), "status=%s", last("feed/status"));
++	snprintf(first, sizeof(first), "%s", last("feed/result"));
++	pass(90);
++	CHECK(!strcmp(last("feed/status"), "idle"), "after 90s: %s", last("feed/status"));
++	SCHED_DONE();
++	CHECK(strcmp(first, last("feed/result")), "two feeds published the same result");
++}
++
++static void test_failed_feed_status_stays_visible(void)
++{
++	handle_feed_command("PRESS");
++	pass(200);
++	CHECK(!strcmp(last("feed/status"), "no_response"), "status=%s", last("feed/status"));
++}
++
++static void test_reconnect_republishes_real_state(void)
++{
++	RX(0xff, 0xff, 0x11, 0x01, 0x01);
++	handle_feed_command("PRESS");
++	g_npub = 0;
++	on_connect(g_mosq, NULL, 0);
++	CHECK(!strcmp(last("feed/status"), "feeding"), "status=%s", last("feed/status"));
++	CHECK(!strcmp(last("chute/blocked"), "true"), "chute=%s", last("chute/blocked"));
++}
++
++/* ---- MCU clock (#15) ---- */
++
++static void test_clock_left_alone_within_5s(void)
++{
++	mcu_time_reply(5);
++	mcu_time_reply(-5);
++	read_tx();
++	CHECK(!SENT(SET_TIME), "clock written for a 5 s drift");
++}
++
++static void test_clock_corrected_past_5s(void)
++{
++	mcu_time_reply(6);
++	read_tx();
++	CHECK(SENT(SET_TIME) == 1, "clock writes: %d", SENT(SET_TIME));
++}
++
++static void test_clock_not_written_near_a_feed(void)
++{
++	t_wall = 1797940800 + 11 * 3600 + 30 * 60 + 60;	/* 23:31:00 */
++	mcu_time_reply(8);
++	read_tx();
++	CHECK(!SENT(SET_TIME), "clock written 60 s after an enabled slot");
++
++	g_schedule[1].enabled = 0;
++	mcu_time_reply(8);
++	read_tx();
++	CHECK(SENT(SET_TIME) == 1, "a disabled slot blocked the write");
++}
++
++/* Slot 00:00, now 23:59:30: near, across midnight. */
++static void test_clock_guard_wraps_midnight(void)
++{
++	g_schedule[1].hour = 0; g_schedule[1].minute = 0;
++	t_wall = 1797940800 + 12 * 3600 - 30;
++	mcu_time_reply(8);
++	read_tx();
++	CHECK(!SENT(SET_TIME), "clock written 30 s before a midnight slot");
++}
++
++static void test_clock_not_written_before_ntp(void)
++{
++	t_ntp_disciplined = 0;
++	mcu_time_reply(5000);
++	read_tx();
++	CHECK(!SENT(SET_TIME), "unsynced system time pushed to the MCU");
++}
++
++static void test_clock_polled_not_blindly_set(void)
++{
++	pass(3700);
++	read_tx();
++	CHECK(!SENT(SET_TIME), "blind hourly clock write");
++	CHECK(SENT(GET_TIME) >= 1, "clock never polled");
++}
++
++/* A schedule edit made while the MCU was deaf is lost, so send it again. */
++static void test_schedule_resent_after_mcu_was_silent(void)
++{
++	mcu_time_reply(0);
++	pass(1);
++	read_tx();
++	CHECK(!SENT(SLOT_SET), "schedule resent with a healthy MCU");
++	pass(700);		/* polls go unanswered */
++	read_tx();
++	mcu_time_reply(0);
++	pass(1);
++	read_tx();
++	CHECK(SENT(SLOT_SET) == 1, "slot writes after recovery: %d", SENT(SLOT_SET));
++}
++
++int main(void)
++{
++	static void (*const tests[])(void) = {
++		test_feed_waits_for_mcu_to_answer,
++		test_feed_retries_the_query_then_feeds_once,
++		test_feed_gives_up_when_mcu_is_silent,
++		test_missing_ack_and_missing_result_differ,
++		test_fc_class_01_completes_the_feed,
++		test_short_result_completes_the_feed,
++		test_repeat_scheduled_feeds_are_visible,
++		test_failed_feed_status_stays_visible,
++		test_reconnect_republishes_real_state,
++		test_clock_left_alone_within_5s,
++		test_clock_corrected_past_5s,
++		test_clock_not_written_near_a_feed,
++		test_clock_guard_wraps_midnight,
++		test_clock_not_written_before_ntp,
++		test_clock_polled_not_blindly_set,
++		test_schedule_resent_after_mcu_was_silent,
++	};
++	setenv("TZ", "UTC", 1);
++	tzset();
++	for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
++		setup();
++		tests[i]();
++		teardown();
++	}
++	if (g_fail) {
++		fprintf(stderr, "\n%d check(s) FAILED\n", g_fail);
++		return 1;
++	}
++	fprintf(stderr, "all daemon tests passed\n");
++	return 0;
++}
 diff --git a/general/package/catd/src/test_uart.c b/general/package/catd/src/test_uart.c
 new file mode 100644
-index 00000000..da3a015c
+index 00000000..e85bd427
 --- /dev/null
 +++ b/general/package/catd/src/test_uart.c
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,284 @@
 +/*
 + * Host-side unit tests for the MCU frame decoders in uart.c.
 + *
@@ -2122,9 +2813,12 @@ index 00000000..da3a015c
 +
 +#include "uart.h"
 +
++#include <pty.h>
 +#include <signal.h>
 +#include <stdio.h>
 +#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
 +
 +/* uart.c references this; provide a definition for the test link. */
 +volatile sig_atomic_t g_running = 1;
@@ -2247,6 +2941,120 @@ index 00000000..da3a015c
 +	      "tod=%d:%d:%d", t.hour, t.minute, t.second);
 +}
 +
++/* Stock treats cmd=0x01 with SOF1=0xFC as a feed completion (pthread_main
++ * 0xd87c); with SOF1=0xFF the same cmd is only the command ack. */
++static void test_feed_result_fc_class_cmd01(void)
++{
++	const uint8_t wire[] = {
++		0xff, 0xfc, 0x01, 0x0a,
++		0x3a, 0x09, 0x03, 0x0e, 0x0b, 0x14, 0x00, 0x20, 0x00, 0x00
++	};
++	struct mcu_frame f = frame_from_wire(wire, sizeof(wire));
++	struct mcu_feed_result r;
++	CHECK(mcu_decode_feed_result(&f, &r) == 0, "FC 01 not accepted");
++	CHECK(r.portions == 2, "portions=%d, want 2", r.portions);
++}
++
++static void test_feed_result_rejects_plain_ack(void)
++{
++	const uint8_t wire[] = { 0xff, 0xff, 0x01, 0x01, 0x00 };
++	struct mcu_frame f = frame_from_wire(wire, sizeof(wire));
++	struct mcu_feed_result r;
++	CHECK(mcu_decode_feed_result(&f, &r) == -1, "ack taken for a result");
++}
++
++/* Stock: a payload shorter than 10 bytes is still a completion, reported as
++ * weight 10, type 1, no sound (0xdcac). */
++static void test_feed_result_short_payload(void)
++{
++	const uint8_t wire[] = { 0xff, 0xfc, 0x07, 0x01, 0x00 };
++	struct mcu_frame f = frame_from_wire(wire, sizeof(wire));
++	struct mcu_feed_result r;
++	memset(&r, 0xAA, sizeof(r));
++	CHECK(mcu_decode_feed_result(&f, &r) == 0, "short result rejected");
++	CHECK(r.weight == 10 && r.portions == 1, "weight=%d portions=%d",
++	      r.weight, r.portions);
++	CHECK(r.feed_type == 1 && r.slot == 0 && r.audio_index == 0,
++	      "type=%d slot=%d audio=%d", r.feed_type, r.slot, r.audio_index);
++}
++
++/* Every byte value must survive the tty layer. 0x0D is the one ICRNL turns
++ * into 0x0A; 0x11/0x13 are XON/XOFF; 0xFF is what PARMRK would double. */
++static void test_rx_is_binary_clean(void)
++{
++	int master, slave;
++	char name[64];
++	const uint8_t wire[] = {
++		0xff, 0xff, 0x0d, 0x08,
++		0x0d, 0x0a, 0x11, 0x13, 0x03, 0x04, 0x7f, 0xff
++	};
++	struct mcu_frame f;
++
++	CHECK(openpty(&master, &slave, name, NULL, NULL) == 0, "openpty");
++	int fd = uart_open(name);
++	CHECK(fd >= 0, "uart_open");
++	CHECK(write(master, wire, sizeof(wire)) == (ssize_t)sizeof(wire), "write");
++	int rc = uart_recv_frame(fd, &f, 1);
++	CHECK(rc == 1, "rc=%d", rc);
++	CHECK(f.cmd == 0x0d, "cmd=0x%02x, want 0x0d", f.cmd);
++	CHECK(memcmp(f.raw, wire, sizeof(wire)) == 0, "bytes changed in transit");
++	close(fd); close(slave); close(master);
++}
++
++/* An undecodable frame must reach the caller with its bytes, for logging. */
++static void test_oversized_length_keeps_raw(void)
++{
++	int sv[2];
++	const uint8_t wire[] = { 0xff, 0xfc, 0x07, 0x40 };
++	struct mcu_frame f;
++
++	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
++	CHECK(write(sv[0], wire, sizeof(wire)) == (ssize_t)sizeof(wire), "write");
++	CHECK(uart_recv_frame(sv[1], &f, 1) == -1, "want -1");
++	CHECK(f.raw_len == 4 && !memcmp(f.raw, wire, 4), "raw_len=%d", f.raw_len);
++	close(sv[0]); close(sv[1]);
++}
++
++static void test_truncated_header_is_an_error(void)
++{
++	int sv[2];
++	const uint8_t wire[] = { 0xff, 0xfc, 0x07 };
++	struct mcu_frame f;
++
++	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
++	CHECK(write(sv[0], wire, sizeof(wire)) == (ssize_t)sizeof(wire), "write");
++	int rc = uart_recv_frame(sv[1], &f, 1);
++	CHECK(rc == -1, "rc=%d, want -1 so the loss gets logged", rc);
++	CHECK(f.raw_len == 3, "raw_len=%d, want 3", f.raw_len);
++	close(sv[0]); close(sv[1]);
++}
++
++/* Stock sends its queries through one helper (0xc5fc) as 5-byte frames with a
++ * single zero payload byte. */
++static void test_queries_match_stock_bytes(void)
++{
++	static const struct {
++		int (*send)(int fd);
++		uint8_t cmd;
++	} q[] = {
++		{ uart_send_get_time,    0x09 },
++		{ uart_send_get_version, 0x0d },
++		{ uart_send_motor_test,  0x0f },
++	};
++	for (unsigned i = 0; i < sizeof(q) / sizeof(q[0]); i++) {
++		int sv[2];
++		uint8_t want[5] = { 0xff, 0xff, q[i].cmd, 0x01, 0x00 };
++		uint8_t got[16] = { 0 };
++
++		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
++		q[i].send(sv[0]);
++		int n = (int)read(sv[1], got, sizeof(got));
++		CHECK(n == 5 && !memcmp(got, want, 5),
++		      "cmd 0x%02x: sent %d bytes", q[i].cmd, n);
++		close(sv[0]); close(sv[1]);
++	}
++}
++
 +int main(void)
 +{
 +	test_feed_result_normal();
@@ -2255,6 +3063,13 @@ index 00000000..da3a015c
 +	test_feed_result_weight_high_byte();
 +	test_feed_result_rejects_other_cmds();
 +	test_time_decode();
++	test_feed_result_fc_class_cmd01();
++	test_feed_result_rejects_plain_ack();
++	test_feed_result_short_payload();
++	test_rx_is_binary_clean();
++	test_oversized_length_keeps_raw();
++	test_truncated_header_is_an_error();
++	test_queries_match_stock_bytes();
 +
 +	if (g_fail) {
 +		printf("\n%d check(s) FAILED\n", g_fail);
@@ -2265,10 +3080,10 @@ index 00000000..da3a015c
 +}
 diff --git a/general/package/catd/src/uart.c b/general/package/catd/src/uart.c
 new file mode 100644
-index 00000000..a53ec35c
+index 00000000..5802af55
 --- /dev/null
 +++ b/general/package/catd/src/uart.c
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,365 @@
 +/*
 + * MCU UART protocol implementation.
 + * See docs/MCU_PROTOCOL.md for the wire format.
@@ -2288,6 +3103,9 @@ index 00000000..a53ec35c
 +
 +extern volatile sig_atomic_t g_running;
 +
++#define BYTE_TIMEOUT_MS   100   /* gap allowed between the two SOF bytes */
++#define FRAME_TIMEOUT_MS  1000  /* rest of a frame; 24 bytes take ~2 ms */
++
 +/* ------------------------------------------------------------------ */
 +/* Port management                                                     */
 +/* ------------------------------------------------------------------ */
@@ -2301,21 +3119,15 @@ index 00000000..a53ec35c
 +	}
 +	fcntl(fd, F_SETFL, 0); /* blocking */
 +
++	/* Build the settings from zero, as the stock firmware does. The tty's
++	 * inherited defaults include ICRNL, which turns every 0x0D the MCU
++	 * sends (the version cmd, hour or minute 13) into 0x0A. */
 +	struct termios tio;
-+	tcgetattr(fd, &tio);
-+
++	memset(&tio, 0, sizeof(tio));
++	tio.c_iflag = IGNPAR;
++	tio.c_cflag = CS8 | CREAD | CLOCAL;
 +	cfsetispeed(&tio, B115200);
 +	cfsetospeed(&tio, B115200);
-+
-+	tio.c_cflag |= (CLOCAL | CREAD);
-+	tio.c_cflag &= ~PARENB;
-+	tio.c_cflag &= ~CSTOPB;
-+	tio.c_cflag &= ~CSIZE;
-+	tio.c_cflag |= CS8;
-+
-+	tio.c_lflag &= ~(ICANON | ECHO | ECHOE | ISIG);
-+	tio.c_iflag &= ~(IXON | IXOFF | IXANY);
-+	tio.c_oflag &= ~OPOST;
 +
 +	/* min=0 vtime=5 (0.5s inter-byte). Reads return whatever's available. */
 +	tio.c_cc[VMIN]  = 0;
@@ -2331,13 +3143,21 @@ index 00000000..a53ec35c
 +/* Internal: blocking I/O with timeout                                 */
 +/* ------------------------------------------------------------------ */
 +
-+static int wait_readable(int fd, int timeout_s)
++/* Deadlines use the monotonic clock in milliseconds: NTP steps the wall clock,
++ * and whole-second arithmetic can round a fresh 1 s timeout down to nothing. */
++static long long now_ms(void)
 +{
-+	time_t deadline = time(NULL) + timeout_s;
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static int wait_readable(int fd, long long deadline)
++{
 +	int ret;
 +
 +	for (;;) {
-+		int remaining = (int)(deadline - time(NULL));
++		long long remaining = deadline - now_ms();
 +		if (remaining < 0)
 +			remaining = 0;
 +
@@ -2346,8 +3166,8 @@ index 00000000..a53ec35c
 +		FD_SET(fd, &rfds);
 +
 +		struct timeval tv;
-+		tv.tv_sec  = remaining;
-+		tv.tv_usec = 0;
++		tv.tv_sec  = (time_t)(remaining / 1000);
++		tv.tv_usec = (suseconds_t)(remaining % 1000) * 1000;
 +
 +		ret = select(fd + 1, &rfds, NULL, NULL, &tv);
 +		if (ret >= 0 || errno != EINTR)
@@ -2360,17 +3180,13 @@ index 00000000..a53ec35c
 +	return ret;
 +}
 +
-+static int read_bytes(int fd, uint8_t *buf, int n, int timeout_s)
++static int read_bytes(int fd, uint8_t *buf, int n, int timeout_ms)
 +{
 +	int total = 0;
-+	time_t deadline = time(NULL) + timeout_s;
++	long long deadline = now_ms() + timeout_ms;
 +
 +	while (total < n) {
-+		int remaining = (int)(deadline - time(NULL));
-+		if (remaining <= 0)
-+			break;
-+
-+		if (wait_readable(fd, remaining) <= 0)
++		if (wait_readable(fd, deadline) <= 0)
 +			break;
 +
 +		ssize_t r = read(fd, buf + total, n - total);
@@ -2444,22 +3260,30 @@ index 00000000..a53ec35c
 +	return write_all(fd, pkt, sizeof(pkt));
 +}
 +
++/*
++ * Queries carry one zero payload byte, exactly as the stock helper (0xc5fc)
++ * sends them. The MCU also answers a 4-byte form with no payload, but was seen
++ * ignoring that form for 11 hours until a 5-byte frame arrived.
++ */
++static int send_query(int fd, uint8_t cmd)
++{
++	uint8_t pkt[5] = { 0xFF, 0xFF, cmd, 0x01, 0x00 };
++	return write_all(fd, pkt, sizeof(pkt));
++}
++
 +int uart_send_get_time(int fd)
 +{
-+	uint8_t pkt[4] = { 0xFF, 0xFF, 0x09, 0x00 };
-+	return write_all(fd, pkt, sizeof(pkt));
++	return send_query(fd, 0x09);
 +}
 +
 +int uart_send_get_version(int fd)
 +{
-+	uint8_t pkt[4] = { 0xFF, 0xFF, 0x0D, 0x00 };
-+	return write_all(fd, pkt, sizeof(pkt));
++	return send_query(fd, 0x0D);
 +}
 +
 +int uart_send_motor_test(int fd)
 +{
-+	uint8_t pkt[4] = { 0xFF, 0xFF, 0x0F, 0x00 };
-+	return write_all(fd, pkt, sizeof(pkt));
++	return send_query(fd, 0x0F);
 +}
 +
 +int uart_send_read_schedule(int fd, int slot)
@@ -2476,21 +3300,21 @@ index 00000000..a53ec35c
 +{
 +	memset(out, 0, sizeof(*out));
 +
-+	time_t deadline = time(NULL) + timeout_s;
++	long long deadline = now_ms() + (long long)timeout_s * 1000;
 +
 +	/* Hunt for SOF (FF + byte >= FC). Single-byte reads to resync on noise. */
 +	uint8_t b = 0, prev = 0;
-+	int have_prev = 0;
 +	for (;;) {
-+		int remaining = (int)(deadline - time(NULL));
-+		if (remaining <= 0)
++		/* Once an FF is in hand, give its partner time to arrive rather
++		 * than dropping half a SOF when the caller's timeout expires. */
++		if (prev == 0xFF && deadline < now_ms() + BYTE_TIMEOUT_MS)
++			deadline = now_ms() + BYTE_TIMEOUT_MS;
++		if (wait_readable(fd, deadline) <= 0)
 +			return 0;
-+		if (wait_readable(fd, remaining) <= 0)
-+			return 0;
-+		if (read_bytes(fd, &b, 1, 1) != 1)
++		if (read(fd, &b, 1) != 1)
 +			return 0;
 +
-+		if (have_prev && prev == 0xFF && b >= 0xFC) {
++		if (prev == 0xFF && b >= 0xFC) {
 +			/* Found SOF */
 +			out->raw[0] = 0xFF;
 +			out->raw[1] = b;
@@ -2499,33 +3323,24 @@ index 00000000..a53ec35c
 +			break;
 +		}
 +		prev = b;
-+		have_prev = 1;
 +	}
 +
-+	/* Read CMD + LEN */
-+	uint8_t hdr[2];
-+	if (read_bytes(fd, hdr, 2, 2) != 2)
-+		return 0;
-+	out->cmd = hdr[0];
-+	out->len = hdr[1];
-+	out->raw[2] = hdr[0];
-+	out->raw[3] = hdr[1];
-+	out->raw_len = 4;
++	/* Read CMD + LEN. From here on a short frame is an error, not a
++	 * timeout: the caller logs whatever is in raw[]. */
++	int got = read_bytes(fd, out->raw + 2, 2, FRAME_TIMEOUT_MS);
++	out->raw_len += got;
++	if (got != 2)
++		return -1;
++	out->cmd = out->raw[2];
++	out->len = out->raw[3];
 +
 +	if (out->len > MCU_MAX_PAYLOAD)
 +		return -1;
 +
-+	if (out->len > 0) {
-+		int got = read_bytes(fd, out->payload, out->len, 5);
-+		if (got <= 0)
-+			return 0;
-+		memcpy(out->raw + 4, out->payload, got);
-+		out->raw_len = 4 + got;
-+		if (got != out->len)
-+			return -1;
-+	}
-+
-+	return 1;
++	got = read_bytes(fd, out->payload, out->len, FRAME_TIMEOUT_MS);
++	memcpy(out->raw + 4, out->payload, got);
++	out->raw_len += got;
++	return got == out->len ? 1 : -1;
 +}
 +
 +/* ------------------------------------------------------------------ */
@@ -2584,10 +3399,23 @@ index 00000000..a53ec35c
 +
 +int mcu_decode_feed_result(const struct mcu_frame *f, struct mcu_feed_result *out)
 +{
-+	if ((f->cmd != 0x07 && f->cmd != 0x15) || f->len < 10)
++	int is_result = f->cmd == 0x07 || f->cmd == 0x15 ||
++			(f->cmd == 0x01 && f->sof1 == 0xFC);
++	if (!is_result)
 +		return -1;
 +	if (!out)
 +		return 0;
++
++	/* A short payload is still a completion; stock reports it as one
++	 * portion of type 1 with no sound (0xdcac). */
++	if (f->len < 10) {
++		memset(out, 0, sizeof(*out));
++		out->weight         = 10;
++		out->portions       = 1;
++		out->feed_type      = 1;
++		out->food_confirmed = (f->cmd == 0x15) ? 1 : 0;
++		return 0;
++	}
 +
 +	/*
 +	 * Layout per libjiake_protocol.so pthread_main (0xdb6c handler):
@@ -2623,10 +3451,10 @@ index 00000000..a53ec35c
 +}
 diff --git a/general/package/catd/src/uart.h b/general/package/catd/src/uart.h
 new file mode 100644
-index 00000000..99aa7d05
+index 00000000..2f9f538e
 --- /dev/null
 +++ b/general/package/catd/src/uart.h
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,153 @@
 +#ifndef CATD_UART_H
 +#define CATD_UART_H
 +
@@ -2752,7 +3580,8 @@ index 00000000..99aa7d05
 +
 +/*
 + * Receive one frame with a per-call timeout (seconds).
-+ * Returns 1 on a parsed frame, 0 on timeout, -1 on error.
++ * Returns 1 on a parsed frame, 0 on timeout, -1 on a truncated or oversized
++ * frame (out->raw / raw_len hold the bytes that did arrive).
 + *
 + * Resyncs on noise: hunts for SOF (FF + byte >= FC), validates LEN,
 + * accumulates LEN bytes of payload.
@@ -2769,7 +3598,10 @@ index 00000000..99aa7d05
 +/* Decode a cmd=0x02 schedule-slot read response into mcu_slot. */
 +int mcu_decode_slot(const struct mcu_frame *f, struct mcu_slot *out);
 +
-+/* Decode a cmd=0x07/0x15 feed-complete frame into *out. Returns 0 on success. */
++/*
++ * Decode a feed-complete frame (cmd=0x07, 0x15, or 0x01 with SOF1=0xFC) into
++ * *out. Returns 0 on success, -1 if the frame is not a feed result.
++ */
 +int mcu_decode_feed_result(const struct mcu_frame *f, struct mcu_feed_result *out);
 +
 +/* Decode a cmd=0x0D firmware version string; null-terminates into out[]. */

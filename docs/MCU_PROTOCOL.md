@@ -40,12 +40,14 @@ not the UART directly (§6). `catd` replaces the entire SoC-side role.
 | Data / parity / stop | 8 / none / 1 |
 | Flow control | none (`IGNPAR`, `VMIN=0`, `VTIME=5`) |
 
+Build the termios from zero, as the stock firmware does. Starting from the tty's defaults leaves `ICRNL` on, which turns every `0x0D` byte from the MCU into `0x0A` (the version command, hour or minute 13).
+
 No init handshake is sent — the MCU emits its version banner unsolicited shortly
 after the port opens.
 
-**Open glitch:** opening the port makes the MCU latch a `0xFF` framing error. Keep
-the fd open persistently and flush ~16 null bytes on connect to clear it (what
-`catd` does) before sending a real command.
+**Open glitch:** opening the port makes the MCU latch a `0xFF` framing error, so keep the fd open persistently.
+
+**The MCU can stop hearing commands.** On 2026-12-22 it ignored about 1300 4-byte version queries over 11 hours while still running. A 5-byte frame got no reply either, but the next query was answered. Before a command that matters, send a 5-byte query (§4.7), wait for its reply, and repeat the query if none comes. The likely cause is lost framing in the MCU's receiver; that is not proven.
 
 ---
 
@@ -91,54 +93,33 @@ Offset  Hex   Meaning
 
 Example (weight = 1): `FF FF 01 0A 3A 09 03 0E 0B 01 00 00 00 0A`
 
-### 4.2 Scheduled / auto feed — 14 bytes — **HIGH (bytes), MEDIUM (field semantics)**
+### 4.2 Scheduled / auto feed — 14 bytes — **HIGH**
 
-Trigger: schedule sync — one packet per meal slot. The cloud layer only ever sends
-**one HH:MM at a time** (no batch schedule frame); multiple meals are sent one at a
-time.
+One packet per meal slot. The feed repeats daily until the slot is overwritten or disabled.
 
 ```
 Offset  Hex/Var   Meaning
 ──────────────────────────────────────────────
-  0     FF        SOF
-  1     FF        SOF
+  0–1   FF FF     SOF
   2     01        Command class: 0x01 (same class as manual)
-  3     0A        Fixed
-  4     A5        Auto-feed marker (vs 0x3A for manual)
-  5     A7        Fixed
-  6     7F        Fixed
+  3     0A        Payload length (10)
+  4–6   A5 A7 7F  Auto-feed marker (vs 3A 09 03 for manual)
   7     HH        Hour (0–23)
   8     MM        Minute (0–59)
-  9     CL        Count low byte (count & 0xFF)
- 10     CH        Count high byte (count >> 8)
- 11     11        Fixed (17)
- 12     DD        Delay (uint8 seconds between cycles)
- 13     WW        Weight (uint8)
+  9     WL        Weight low byte (portions × 10)
+ 10     WH        Weight high byte
+ 11     11        0x11 = enabled, 0x10 = disabled (stock's encoder only writes 0x11)
+ 12     SS        Slot (1–6)
+ 13     AA        Sound-clip index (0 = silent)
 ```
 
-Example — `08:30, weight 5, count 2, delay 60s`: `FF FF 01 0A A5 A7 7F 08 1E 02 00 11 3C 05`
+Example, slot 1 at 23:30, 2 portions: `FF FF 01 0A A5 A7 7F 17 1E 14 00 11 01 00`. There is no trailing `0x0A`. The field order comes from the stock call site (`pthread_main:0xf5e8`), and the MCU echoes the same 10 bytes in the feed result.
 
-The differentiator from manual feed is bytes 4–6 (`A5 A7 7F` vs `3A 09 03 0E`); the
-MCU dispatches on these. **Not fully decoded:** the firmware writes 14 bytes with
-no explicit `0x0A` terminator here — unconfirmed whether the wire frame appends one.
+### 4.3 Time sync — 10 bytes — **HIGH**
 
-### 4.3 Time sync — 10 bytes — **MEDIUM**
+`FF FF 06 06 <year-1960> <month> <day> <hour> <minute> <second>`
 
-```
-Offset  Hex/Var   Meaning
-─────────────────────────────────
-  0     FF        SOF
-  1     FF        SOF
-  2     06        Command class: 0x06 = time sync
-  3     06        Length / subtype
-  4     hh        Hour
-  5     mm        Minute
-  6     ss        Second
-  7–9   ?? ?? ??  Extra time fields (date? day-of-week?)
-```
-
-The MCU echoes back on success. **Not fully decoded:** bytes 7–9 and the exact byte
-order are unverified.
+Stock writes the clock only when it is more than 5 s off, and not within 120 s of an enabled feed.
 
 ### 4.4 Boot re-feed replay — **HIGH**
 
@@ -157,6 +138,10 @@ command bytes carried over this channel aren't captured.
 P2P case `'w'` writes an arbitrary payload straight to the UART. Likely for
 GPS-equipped board variants; not exercised on `DOGNESS_PETS_V200_BREAD_DEVICE`.
 
+### 4.7 Queries — 5 bytes — **HIGH**
+
+`FF FF <cmd> 01 00`, all built by one stock helper (`0xc5fc`): `0x09` get time, `0x0D` get version, `0x0F` motor test. The MCU normally answers a 4-byte form with length 0 too, but see §2.
+
 ---
 
 ## 5. MCU → SoC (RX)
@@ -170,10 +155,10 @@ the stock firmware routes both through one handler (`pthread_main:0xdb6c`) and r
 
 | Off | Bytes | Field | Meaning |
 |---|---|---|---|
-| 0–4 | 5 | — | diagnostic / pad (zero on a real feed) |
+| 0–4 | 5 | — | echo of the command: `3A 09 03 0E 0B` manual, `A5 A7 7F HH MM` scheduled (older captures show zeros) |
 | **5–6** | **2 (LE)** | **`weight`** | commanded/echoed amount in MCU units = `portions × 10`; live `0a 00` = 10 = 1 portion |
 | 7 | 1 | `status` | packed: `>>4` = feed_type, `& 0x0E` = slot/`mem_id`, bit0 = valid marker; live `0x21`. **Not a weight.** |
-| 8 | 1 | — | pad |
+| 8 | 1 | slot | schedule slot for a scheduled feed, 0 for manual |
 | 9 | 1 | `audio_index` | echoed sound-clip index (0 = silent) |
 
 `weight = payload[5] | (payload[6] << 8)`. **There is no load cell** — `weight` is the
@@ -184,6 +169,11 @@ commanded amount, not a measurement. `portions = weight / 10`.
 > `payload[7]` (`0x21`) is a packed status byte, and the strings that draft cited
 > (`y:%d %d %d %d %d %d`, `22 recive mem id…`) are actually the clock dump and the
 > outbound shm-command dump, not the feed result.
+
+Stock also accepts two other completions (neither captured on the wire yet):
+
+- `FF FC 01 …`, same payload. The second SOF byte decides: `FF FF 01` is only the command ack.
+- Any of these with a payload under 10 bytes, taken as 1 portion, type 1, no sound.
 
 Concrete frames seen on the wire (feed-complete uses a `FF FC` SOF variant):
 
@@ -198,13 +188,11 @@ Concrete frames seen on the wire (feed-complete uses a `FF FC` SOF variant):
 
 ### 5.2 Version banner — ASCII — **HIGH (exists)**
 
-On first contact the MCU sends `v <version>\n` (the SoC stores it to
-`/tmp/micro_verson.txt` — firmware typo, "verson").
+`FF FF 0D <len> <ASCII>`, sent in reply to the version query (§4.7). This unit reports `S-LY-A06.1.6`. Stock saves it to `/tmp/micro_verson.txt` (firmware typo, "verson").
 
 ### 5.3 Time-sync ACK — **LOW**
 
-The MCU echoes time after a sync command (firmware logs `"sync ipc time from
-micro!!"`). Exact wire format **undecoded**.
+Stock expects `FF FC 06 01 55` after a clock write and asks for the time (§4.7) if the payload is anything else. A time reply is `cmd=0x09`, or `0x06` with a 6-byte payload, in the §4.3 field order.
 
 ### 5.4 Error frame — **LOW**
 
@@ -249,10 +237,11 @@ Everything else is internal and never touches the MCU.
 
 ```
 TX MANUAL FEED (14B):  FF FF 01 0A 3A 09 03 0E 0B <weight> 00 00 00 0A
-TX AUTO FEED   (14B):  FF FF 01 0A A5 A7 7F <hh> <mm> <cnt_lo> <cnt_hi> 11 <delay> <weight>
-TX TIME SYNC   (10B):  FF FF 06 06 <hh> <mm> <ss> <??> <??> <??>      (bytes 7-9 undecoded)
+TX AUTO FEED   (14B):  FF FF 01 0A A5 A7 7F <hh> <mm> <wt_lo> <wt_hi> 11 <slot> <audio>
+TX TIME SYNC   (10B):  FF FF 06 06 <yr-1960> <mon> <day> <hh> <mm> <ss>
+TX QUERY        (5B):  FF FF <09 time | 0D version | 0F motor test> 01 00
 RX FEED COMPLETE:      FF FC 07/15 0A  p0..p4  <wt_lo> <wt_hi>  <status>  p8  <audio_idx>
                        weight = p5 | (p6<<8)  (portions = weight/10); p7 = >>4 type, &0x0E slot
-RX VERSION:            v <version>\n
+RX VERSION:            FF FF 0D <len> <ASCII version>
 RX FEED ERROR:         FF FF … cmd 0x05, payload[0] = error code
 ```
