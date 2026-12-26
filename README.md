@@ -258,6 +258,8 @@ Full procedure, every flashing path, and recovery are in
   ([`scripts/flash_rootfs_telnet.sh`](scripts/flash_rootfs_telnet.sh)) — but the
   32 MB build won't fit the stock chip, and lite was left experimental.
 
+* **Keep the stock firmware (no soldering, no reflashing).** [kiusnax/F01-MQTT](https://github.com/kiusnax/F01-MQTT) is a separate project, built on the protocol and pinout notes here, that runs a local MQTT + RTSP daemon from the stock firmware's writable config partition. We haven't tested it.
+
 > **You can't really brick it.** Worst case, clip a SOIC-8 onto the flash chip and
 > rewrite it with the CH341A — the same write as a clean install. A bad kernel or
 > rootfs is recovered from U-Boot over UART; a bad U-Boot, with the clip. Keep a
